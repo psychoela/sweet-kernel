@@ -26,8 +26,6 @@
 #include <linux/kernel_stat.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/sched.h>
-#include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
@@ -692,18 +690,9 @@ static ssize_t store_##file_name					\
 	int ret, temp;							\
 	struct cpufreq_policy new_policy;				\
 									\
-	if (strcmp(current->comm, "sh") != 0 && 		\
-	    strcmp(current->comm, "su") != 0 && 		\
-	    strcmp(current->comm, "bash") != 0 &&		\
-	    strcmp(current->comm, "echo") != 0) {	\
+	if (task_is_booster(current))					\
 		return count;						\
-	}								\
 									\
-	if (current->real_parent) {				\
-		if (!strncmp(current->real_parent->comm, "init", 4)) {			\
-			return count;					\
-		}									\
-	}								\
 	memcpy(&new_policy, policy, sizeof(*policy));			\
 	new_policy.min = policy->user_policy.min;			\
 	new_policy.max = policy->user_policy.max;			\
@@ -2315,6 +2304,9 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	/* adjust if necessary - hardware incompatibility */
 	blocking_notifier_call_chain(&cpufreq_policy_notifier_list,
 			CPUFREQ_INCOMPATIBLE, new_policy);
+
+	blocking_notifier_call_chain(&cpufreq_policy_notifier_list,
+			CPUFREQ_THERMAL, new_policy);
 
 	/*
 	 * verify the cpu speed can be set within this limit, which might be

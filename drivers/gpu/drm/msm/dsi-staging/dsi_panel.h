@@ -20,6 +20,7 @@
 #include <linux/bitops.h>
 #include <linux/errno.h>
 #include <linux/backlight.h>
+#include <linux/workqueue.h>
 #include <drm/drm_panel.h>
 #include <drm/msm_drm.h>
 
@@ -254,6 +255,15 @@ struct dsi_panel {
 	bool doze_enabled;
 	enum dsi_doze_mode_type doze_mode;
 
+	/*
+	 * While the panel is in AOD the doze command owns the DBV register, so
+	 * the normal backlight level has to be kept aside and restored once the
+	 * panel has left AOD (LP1/LP2 -> NOLP).
+	 */
+	bool in_aod;
+	u32 last_bl_lvl;
+	struct delayed_work nolp_bl_delay_work;
+
 	int hbm_mode;
 	bool resend_ea_hbm;
 
@@ -393,5 +403,8 @@ int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status);
 u32 dsi_panel_get_fod_dim_alpha(struct dsi_panel *panel);
 
 int dsi_panel_apply_hbm_mode(struct dsi_panel *panel);
+
+void dsi_panel_calc_dsi_transfer_time(struct dsi_host_common_cfg *config,
+		struct dsi_display_mode *mode, u32 frame_threshold_us);
 
 #endif /* _DSI_PANEL_H_ */
