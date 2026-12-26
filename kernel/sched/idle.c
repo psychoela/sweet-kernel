@@ -114,7 +114,7 @@ static int call_cpuidle(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	 * update no idle residency and return.
 	 */
 	if (current_clr_polling_and_test()) {
-		dev->last_residency = 0;
+		dev->last_residency_ns = 0;
 		local_irq_enable();
 		return -EBUSY;
 	}
@@ -248,8 +248,6 @@ static void do_idle(void)
 			tick_nohz_idle_stop_tick();
 			cpuhp_report_idle_dead();
 			arch_cpu_idle_dead();
-		} else {
-			cpuidle_set_idle_cpu(cpu);
 		}
 
 		arch_cpu_idle_enter();
@@ -267,7 +265,6 @@ static void do_idle(void)
 		} else {
 			cpuidle_idle_call();
 		}
-		cpuidle_clear_idle_cpu(cpu);
 		arch_cpu_idle_exit();
 	}
 
