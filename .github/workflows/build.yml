@@ -209,6 +209,41 @@ jobs:
             echo "$LEFT"
             exit 1
           fi
+          # Fixes needed once tracing is switched on (the Tracepoint backend needs it)
+          cat > /tmp/trace_fix.py <<'PY'
+          import pathlib
+          def fix(path, old, new):
+              p = pathlib.Path(path)
+              t = p.read_text(errors="surrogateescape")
+              if old not in t:
+                  print("%s: '%s' not found, skipped" % (path, old.strip()))
+                  return
+              p.write_text(t.replace(old, new), errors="surrogateescape")
+              print("%s: fixed '%s'" % (path, old.strip()))
+          h = "include/trace/events/sched.h"
+          # the tree's scheduler has no rq->cpu_load[], and util_est is a plain unsigned int
+          fix(h, "= task_rq(p)->cpu_load[0];", "= 0;")
+          fix(h, "= avg->util_est.enqueued;", "= avg->util_est;")
+          fix(h, "= avg->util_est.ewma;", "= 0;")
+          fix(h, "= cfs_rq->avg.util_est.enqueued;", "= cfs_rq->avg.util_est;")
+          # FinaSU 2.3.1 uses pr_info_ratelimited without including ratelimit.h
+          fix("KernelSU/kernel/feature/kernel_umount.c", "#include <linux/printk.h>\n",
+              "#include <linux/printk.h>\n#include <linux/ratelimit.h>\n")
+          # bpf_trace.c (built once tracing is on) calls do_bpf_send_signal, which the tree never defines
+          b = "kernel/trace/bpf_trace.c"
+          if "void do_bpf_send_signal(" not in pathlib.Path(b).read_text():
+              init = "static int __init send_signal_irq_work_init(void)"
+              fix(b, init, "\n".join([
+                  "static void do_bpf_send_signal(struct irq_work *entry)",
+                  "{",
+                  "\tstruct send_signal_irq_work *work =",
+                  "\t\tcontainer_of(entry, struct send_signal_irq_work, irq_work);",
+                  "",
+                  "\tgroup_send_sig_info(work->sig, SEND_SIG_PRIV, work->task, work->type);",
+                  "}",
+                  "", init]))
+          PY
+          python3 /tmp/trace_fix.py
           ln -s ../KernelSU/kernel drivers/kernelsu
           grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
           grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
