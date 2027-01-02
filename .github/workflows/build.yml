@@ -21,6 +21,15 @@ on:
     branches: [ksu-next]
   workflow_dispatch:
     inputs:
+      root:
+        description: "Root solution: bakasu (manual hooks) or finasu (EXPERIMENTAL on 4.14: Built-In + Tracepoint)"
+        type: choice
+        options: [bakasu, finasu]
+        default: bakasu
+      finasu_ref:
+        description: "LyraVoid/FinaSU tag/branch/commit (only used when root = finasu)"
+        type: string
+        default: v2.3.1
       ksu_ref:
         description: "Baka-SU/BakaSU ref: 'latest' = tip of main, or type a tag/branch/commit (e.g. v4.2.0-rc3)"
         type: string
@@ -64,6 +73,8 @@ env:
   # SUSFS is OFF for push builds (BakaSU manual hooks + NoMount); it is only built when a manual
   # run ticks enable_susfs, which switches BakaSU to its SUSFS Inline Hook mode
   ENABLE_SUSFS: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_susfs }}
+  # Root solution: push builds always use BakaSU; a manual run can pick finasu
+  ROOT: ${{ github.event_name == 'workflow_dispatch' && inputs.root || 'bakasu' }}
   # fgetpriority (built in) is ON for push builds; a manual run can untick enable_fgetpriority
   ENABLE_FGETPRIORITY: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_fgetpriority }}
 
@@ -80,7 +91,15 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Check options
+        run: |
+          if [ "$ROOT" = "finasu" ] && [ "$ENABLE_SUSFS" = "true" ]; then
+            echo "::error::root=finasu with enable_susfs is not supported by this workflow (the SUSFS step is written for BakaSU). Untick enable_susfs."
+            exit 1
+          fi
+
       - name: Fetch KernelSU
+        if: env.ROOT == 'bakasu'
         env:
           IN_KSU_REF: ${{ inputs.ksu_ref }}
         run: |
@@ -116,6 +135,89 @@ jobs:
             echo "SLUG=bakasu" >> "$GITHUB_ENV"
           fi
           echo "KSU_DESC=${KSU_REPO} @ ${SHORT} (${DESC})" >> "$GITHUB_ENV"
+
+      # FinaSU (LyraVoid/FinaSU), Built-In + Tracepoint. EXPERIMENTAL on 4.14. The Tracepoint backend needs no
+      # source hooks, so the tree's old KernelSU hook blocks are removed.
+      - name: Fetch FinaSU and remove old KSU hooks
+        if: env.ROOT == 'finasu'
+        env:
+          IN_FINASU_REF: ${{ inputs.finasu_ref }}
+        run: |
+          set -e
+          REF="${IN_FINASU_REF:-v2.3.1}"
+          rm -rf KernelSU drivers/kernelsu
+          # full clone: the version number comes from git history
+          git clone --quiet https://github.com/LyraVoid/FinaSU KernelSU
+          git -C KernelSU checkout -q "$REF" || { echo "::error::ref '$REF' not found in LyraVoid/FinaSU"; exit 1; }
+          cat > /tmp/strip_ksu.py <<'PY'
+          import pathlib, re
+
+          DIRECTIVE = re.compile(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)")
+
+          def kind(word, rest):
+              """'on' / 'off' if the condition only tests CONFIG_KSU* symbols, else None."""
+              rest = re.sub(r"/\*.*?\*/|//.*|/\*.*", "", rest).strip()
+              syms = re.findall(r"CONFIG_\w+", rest)
+              if not syms or not all(s.startswith("CONFIG_KSU") for s in syms):
+                  return None
+              if word == "ifdef":
+                  return "on"
+              if word == "ifndef":
+                  return "off"
+              return "off" if rest.startswith("!") else "on"
+
+          def strip(lines):
+              out, stack, changed = [], [], 0      # stack: [kind, in_else]
+              for line in lines:
+                  m = DIRECTIVE.match(line)
+                  word = m.group(1) if m else None
+                  visible = all(k is None or ((k == "on") == e) for k, e in stack)
+                  if word in ("if", "ifdef", "ifndef"):
+                      k = kind(word, m.group(2))
+                      stack.append([k, False])
+                      if k:
+                          changed += 1
+                          continue
+                  elif word in ("else", "elif") and stack and stack[-1][0]:
+                      if word == "elif":
+                          raise SystemExit("#elif inside a CONFIG_KSU block: strip it by hand")
+                      stack[-1][1] = True
+                      continue
+                  elif word == "endif" and stack:
+                      if stack.pop()[0]:
+                          continue
+                  if visible:
+                      out.append(line)
+              return out, changed
+
+          for top in ("fs", "kernel", "drivers", "security", "include", "arch/arm64"):
+              for p in pathlib.Path(top).rglob("*.[ch]"):
+                  if p.is_symlink() or "kernelsu" in p.parts:
+                      continue
+                  text = p.read_text(errors="surrogateescape")
+                  if "CONFIG_KSU" not in text:
+                      continue
+                  out, n = strip(text.splitlines(keepends=True))
+                  if n:
+                      p.write_text("".join(out), errors="surrogateescape")
+                      print("%s: stripped %d KSU block(s)" % (p, n))
+          PY
+          python3 /tmp/strip_ksu.py
+          LEFT="$(grep -rnwE "ksu_[A-Za-z0-9_]+" fs kernel drivers security include arch/arm64 --include='*.[ch]' --exclude-dir=nomount || true)"
+          if [ -n "$LEFT" ]; then
+            echo "::error::old KSU references are still in the tree; they would break the link"
+            echo "$LEFT"
+            exit 1
+          fi
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          SHORT="$(git -C KernelSU rev-parse --short HEAD)"
+          DESC="$(git -C KernelSU describe --tags --always)"
+          echo "VARIANT=finasu" >> "$GITHUB_ENV"
+          echo "VARIANT_NAME=FinaSU ${DESC}" >> "$GITHUB_ENV"
+          echo "SLUG=finasu" >> "$GITHUB_ENV"
+          echo "KSU_DESC=LyraVoid/FinaSU @ ${SHORT} (${DESC})" >> "$GITHUB_ENV"
 
       - name: Integrate NoMount into the kernel
         env:
@@ -171,7 +273,7 @@ jobs:
       #     (required on Android 16+, harmless on older), plus the fstat64 return hook (32-bit su): BakaSU's
       #     compile-time check fails the build without it.
       - name: Adapt manual hooks for BakaSU
-        if: env.ENABLE_SUSFS != 'true'
+        if: env.ROOT == 'bakasu' && env.ENABLE_SUSFS != 'true'
         run: |
           set -e
           cat > fs/ksu_hook_stubs.c <<'EOF'
@@ -638,7 +740,16 @@ jobs:
           # BakaSU hook mode: manual hooks (the tracepoint hook is GKI 2.0 only). On kernels < 6.8 the
           # setuid / init.rc / input hooks are applied automatically via LSM / input handler, and
           # KALLSYMS_ALL spares us from un-static'ing the SELinux symbols BakaSU would otherwise check for.
-          if [ "$ENABLE_SUSFS" != "true" ]; then
+          if [ "$ROOT" = "finasu" ]; then
+            # FTRACE_SYSCALLS selects TRACEPOINTS on 4.14
+            scripts/config --file out/.config -e MODULES -e KPROBES -e EXT4_FS -e KSU -e KALLSYMS -e KALLSYMS_ALL \
+              -e FTRACE -e FTRACE_SYSCALLS -e TMPFS -e KSU_HOOK_TRACEPOINT
+            make O=out ARCH=arm64 olddefconfig
+            grep -E "^CONFIG_KSU|^CONFIG_KPROBES|^CONFIG_TRACEPOINTS|^CONFIG_FTRACE_SYSCALLS|^CONFIG_HAVE_SYSCALL_TRACEPOINTS" out/.config || true
+            for o in KSU KSU_HOOK_TRACEPOINT KPROBES TRACEPOINTS KALLSYMS_ALL; do
+              grep -q "^CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o=y is not set in the final config"; exit 1; }
+            done
+          elif [ "$ENABLE_SUSFS" != "true" ]; then
             scripts/config --file out/.config -e KSU -d KSU_TRACEPOINT_HOOK -e KSU_MANUAL_HOOK \
               -e KSU_MANUAL_HOOK_AUTO_SETUID_HOOK -e KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
               -e KSU_MANUAL_HOOK_AUTO_INPUT_HOOK -e KALLSYMS -e KALLSYMS_ALL
@@ -684,13 +795,28 @@ jobs:
 
       - name: Build kernel
         run: |
-          make -k -j"$(nproc)" O=out ARCH=arm64 \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            2>&1 | tee build.log
+          MAKE_ARGS=(O=out ARCH=arm64
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-)
+          if [ "$ROOT" = "finasu" ]; then
+            # preinit needs the UAPI headers in out/usr/include before the driver Makefile is read
+            make "${MAKE_ARGS[@]}" headers_install
+            # signature of the official FinaSU manager (FinaSU get-started guide)
+            MAKE_ARGS+=(KSU_REQUIRE_PREINIT=1
+              KSU_EXPECTED_SIZE2=0x02cc
+              KSU_EXPECTED_HASH2=2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458
+              KSU_SECOND_SIGNATURE_RELEASE=1)
+          fi
+          make -k -j"$(nproc)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log
+          if [ "$ROOT" = "finasu" ]; then
+            # the preinit runner is executed by init on the phone: it must be an arm64 binary
+            RUNNER="$(find -L out/drivers/kernelsu -name runner.elf | head -1)"
+            [ -n "$RUNNER" ] || { echo "::error::FinaSU preinit runner.elf was not built"; exit 1; }
+            llvm-readelf -h "$RUNNER" | grep -q "AArch64" || { echo "::error::runner.elf is not AArch64"; llvm-readelf -h "$RUNNER"; exit 1; }
+          fi
 
       - name: Show build errors
         if: failure() && hashFiles('build.log') != ''
@@ -798,7 +924,12 @@ jobs:
             echo "\`${{ steps.verify.outputs.krel }}\`"
             echo
             echo "- 🔑 **Root:** ${VARIANT_NAME}"
-            echo "- 📲 **Manager:** BakaSU manager (use a version matching this build)"
+            if [ "$ROOT" = "finasu" ]; then
+              echo "- 📲 **Manager:** official FinaSU manager (same version as the driver)"
+              echo "- 🧪 **Experimental:** FinaSU Built-In on 4.14"
+            else
+              echo "- 📲 **Manager:** BakaSU manager (use a version matching this build)"
+            fi
             echo "- 📁 **NoMount:** built in (install the NoMount module after flashing)"
             if [ "$ENABLE_FGETPRIORITY" = "true" ]; then
               echo "- 🧷 **fgetpriority:** built in (${FGP_DESC})"
